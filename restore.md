@@ -64,86 +64,190 @@ tmux new -s restore-v2
 ```
 nano /root/restore-golden.sh
 ```
-
 ```
-
 #!/bin/bash
 
 set -Eeuo pipefail
 
+# ==================================================
+# DGX Spark Golden Image V2.0 Restore Script
+# Revision 2.2
+# ==================================================
+
 BACKUP="/mnt/backup/DGX-Spark-Golden-V2.0"
-TARGET="/dev/nvme0n1"
 MOUNT="/mnt/backup"
+TARGET="/dev/nvme0n1"
 
 SOURCE_SERIAL="S8C2NG0YA55698"
 BACKUP_SERIAL="00000000NACGBJR4"
 
-NAMES=(unused efi root home var vartmp log audit docker data)
+NAMES=(
+    unused
+    efi
+    root
+    home
+    var
+    vartmp
+    log
+    audit
+    docker
+    data
+)
+
+PASS_COUNT=0
+FAIL_COUNT=0
 
 fail() {
+    echo
     echo "ERROR: $*"
     exit 1
 }
 
+section() {
+    echo
+    echo "=================================================="
+    echo "$*"
+    echo "=================================================="
+}
+
 trap 'echo "RESTORE FAILED at line $LINENO"' ERR
 
-# =====================================
-# 1. Safety checks
-# =====================================
+# ==================================================
+# 01 - Environment checks
+# ==================================================
 
-[[ $EUID -eq 0 ]] \
-    || fail "Run as root."
+section "01 - Environment Checks"
+
+[[ "$EUID" -eq 0 ]] \
+    || fail "Run this script as root."
 
 [[ "$(findmnt -n -o FSTYPE /)" == "overlay" ]] \
     || fail "Not running in Live Ubuntu."
 
-mountpoint -q "$MOUNT" \
-    || fail "Backup HDD not mounted."
+for cmd in \
+    sgdisk \
+    partclone.restore \
+    zstd \
+    sha256sum \
+    lsblk \
+    blkid \
+    blockdev \
+    partprobe \
+    udevadm \
+    e2fsck \
+    fsck.fat \
+    flock
+do
+    command -v "$cmd" >/dev/null \
+        || fail "Missing command: $cmd"
+done
 
 [[ -b "$TARGET" ]] \
-    || fail "Target disk not found."
+    || fail "Target NVMe not found."
 
-OPTIONS=$(findmnt -n -o OPTIONS "$MOUNT")
+[[ "$(lsblk -dn -o TYPE "$TARGET")" == "disk" ]] \
+    || fail "Target is not a whole disk."
 
-[[ ",$OPTIONS," == *,ro,* ]] \
-    || fail "Backup HDD must be read-only."
+# Prevent concurrent restore
 
-DEST=$(findmnt -n -o SOURCE "$MOUNT")
+mkdir -p /run/lock
 
-[[ "$DEST" != "$TARGET"* ]] \
-    || fail "Backup HDD is on target disk."
+exec 9>/run/lock/dgx-restore.lock
 
-BACKUP_DISK=$(lsblk -no PKNAME "$DEST")
+flock -n 9 \
+    || fail "Another restore is running."
 
-[[ "$(lsblk -dn -o SERIAL "/dev/$BACKUP_DISK" | xargs)" == "$BACKUP_SERIAL" ]] \
+# ==================================================
+# 02 - Backup HDD verification
+# ==================================================
+
+section "02 - Backup HDD Verification"
+
+mountpoint -q "$MOUNT" \
+    || fail "Backup HDD is not mounted."
+
+BACKUP_DEVICE=$(findmnt -n -o SOURCE -M "$MOUNT")
+
+BACKUP_FS=$(findmnt -n -o FSTYPE -M "$MOUNT")
+
+BACKUP_OPTIONS=$(findmnt -n -o OPTIONS -M "$MOUNT")
+
+[[ "$BACKUP_FS" == "exfat" ]] \
+    || fail "Unexpected backup filesystem."
+
+[[ ",$BACKUP_OPTIONS," == *,ro,* ]] \
+    || fail "Backup HDD must be mounted read-only."
+
+BACKUP_PARENT=$(lsblk -dn -o PKNAME "$BACKUP_DEVICE" | xargs)
+
+[[ -n "$BACKUP_PARENT" ]] \
+    || fail "Cannot identify backup disk."
+
+[[ "/dev/$BACKUP_PARENT" != "$TARGET" ]] \
+    || fail "Backup HDD and target disk are identical."
+
+ACTUAL_BACKUP_SERIAL=$(
+    lsblk -dn -o SERIAL "/dev/$BACKUP_PARENT" | xargs
+)
+
+[[ "$ACTUAL_BACKUP_SERIAL" == "$BACKUP_SERIAL" ]] \
     || fail "Backup HDD serial mismatch."
 
-SERIAL=$(lsblk -dn -o SERIAL "$TARGET" | xargs)
+[[ -d "$BACKUP" ]] \
+    || fail "Golden Image directory not found."
 
-[[ -n "$SERIAL" ]] \
+echo "Backup device : $BACKUP_DEVICE"
+echo "Backup serial : $ACTUAL_BACKUP_SERIAL"
+echo "Backup FS     : $BACKUP_FS"
+echo "Backup mode   : Read-only"
+
+# ==================================================
+# 03 - Target NVMe verification
+# ==================================================
+
+section "03 - Target NVMe Verification"
+
+TARGET_SERIAL=$(lsblk -dn -o SERIAL "$TARGET" | xargs)
+
+[[ -n "$TARGET_SERIAL" ]] \
     || fail "Cannot identify target serial."
 
-[[ "$SERIAL" != "$SOURCE_SERIAL" ]] \
-    || fail "This is the original Golden Image source disk!"
+[[ "$TARGET_SERIAL" != "$SOURCE_SERIAL" ]] \
+    || fail "Target is the original Golden Image source disk!"
 
 check_unmounted() {
-    if lsblk -nr -o MOUNTPOINTS "$TARGET" \
-        | grep -q '[^[:space:]]'; then
+
+    local MOUNT_STATUS
+
+    MOUNT_STATUS=$(lsblk -nr -o MOUNTPOINTS "$TARGET")
+
+    if [[ "$MOUNT_STATUS" =~ [^[:space:]] ]]; then
         fail "Target disk has mounted or active partitions."
     fi
+
+    local NODE
+    local HOLDER
+
+    while read -r NODE; do
+
+        for HOLDER in "/sys/class/block/$NODE/holders/"*; do
+            [[ ! -e "$HOLDER" ]] \
+                || fail "Target device $NODE has an active holder."
+        done
+
+    done < <(lsblk -nr -o KNAME "$TARGET")
 }
 
 check_unmounted
 
-# Prevent concurrent restores
-exec 9>/run/lock/dgx-restore.lock
-flock -n 9 || fail "Another restore is running."
+echo "Target disk   : $TARGET"
+echo "Target serial : $TARGET_SERIAL"
 
-# =====================================
-# 2. Validate Golden Image
-# =====================================
+# ==================================================
+# 04 - Golden Image files verification
+# ==================================================
 
-cd "$BACKUP"
+section "04 - Golden Image Files"
 
 FILES=(
     gpt.bin
@@ -156,46 +260,79 @@ FILES=(
 )
 
 for i in {1..9}; do
+
     FILES+=("p${i}-${NAMES[$i]}.img.zst")
+
 done
 
-[[ -s SHA256SUMS ]] \
+[[ -s "$BACKUP/SHA256SUMS" ]] \
     || fail "SHA256SUMS missing."
 
-for file in "${FILES[@]}"; do
+for FILE in "${FILES[@]}"; do
 
-    [[ -s "$file" ]] \
-        || fail "Missing file: $file"
+    [[ -s "$BACKUP/$FILE" ]] \
+        || fail "Missing image file: $FILE"
 
-    grep -Fqx "$(grep -F "  $file" SHA256SUMS | head -1)" SHA256SUMS \
-        || fail "Missing checksum: $file"
+    ENTRY_COUNT=$(
+        awk -v name="$FILE" \
+            '$2 == name {count++}
+             END {print count+0}' \
+            "$BACKUP/SHA256SUMS"
+    )
 
-    grep -Eq "^[a-fA-F0-9]{64}  ${file//./\\.}$" SHA256SUMS \
-        || fail "Invalid checksum entry: $file"
+    [[ "$ENTRY_COUNT" -eq 1 ]] \
+        || fail "Missing or duplicate checksum: $FILE"
+
+    echo "PASS: $FILE"
 
 done
 
-if compgen -G "*.partial" >/dev/null; then
-    fail "Incomplete image files found."
+if compgen -G "$BACKUP/*.partial" >/dev/null; then
+    fail "Incomplete image files detected."
 fi
 
-sha256sum -c SHA256SUMS
+echo "All expected files are present."
 
-# =====================================
-# 3. Validate disk size
-# =====================================
+# ==================================================
+# 05 - SHA256 verification
+# ==================================================
 
-SOURCE_SIZE=$(cat disk-size.txt)
+section "05 - SHA256 Verification"
+
+CHECKSUM_COUNT=$(wc -l < "$BACKUP/SHA256SUMS")
+
+[[ "$CHECKSUM_COUNT" -eq 16 ]] \
+    || fail "Expected 16 SHA256 entries."
+
+(
+    cd "$BACKUP"
+    sha256sum --strict -c SHA256SUMS
+) || fail "SHA256 verification failed."
+
+echo "All SHA256 checks passed."
+
+# ==================================================
+# 06 - Disk size and sector checks
+# ==================================================
+
+section "06 - Disk Size and Sector Checks"
+
+SOURCE_SIZE=$(tr -d '[:space:]' < "$BACKUP/disk-size.txt")
+
+SOURCE_SECTOR=$(tr -d '[:space:]' < "$BACKUP/sector-size.txt")
+
 TARGET_SIZE=$(blockdev --getsize64 "$TARGET")
 
-SOURCE_SECTOR=$(cat sector-size.txt)
 TARGET_SECTOR=$(blockdev --getss "$TARGET")
 
 [[ "$SOURCE_SIZE" =~ ^[0-9]+$ ]] \
-    || fail "Invalid source size."
+    || fail "Invalid source disk size."
 
 [[ "$SOURCE_SECTOR" =~ ^[0-9]+$ ]] \
-    || fail "Invalid sector size."
+    || fail "Invalid source sector size."
+
+(( SOURCE_SIZE > 0 && SOURCE_SECTOR > 0 )) \
+    || fail "Invalid source disk metadata."
 
 (( TARGET_SIZE >= SOURCE_SIZE )) \
     || fail "Target disk is smaller than source."
@@ -203,50 +340,95 @@ TARGET_SECTOR=$(blockdev --getss "$TARGET")
 [[ "$SOURCE_SECTOR" == "$TARGET_SECTOR" ]] \
     || fail "Logical sector size mismatch."
 
-# =====================================
-# 4. Restore progress directory
-# =====================================
+echo "Source bytes   : $SOURCE_SIZE"
+echo "Target bytes   : $TARGET_SIZE"
+echo "Source sector  : $SOURCE_SECTOR"
+echo "Target sector  : $TARGET_SECTOR"
 
-IMAGE_ID=$(sha256sum SHA256SUMS | awk '{print $1}')
+# ==================================================
+# 07 - Restore progress
+# ==================================================
 
-STATE="/root/restore-v2-state/${SERIAL}/${IMAGE_ID}"
+section "07 - Restore Progress"
+
+IMAGE_ID=$(
+    sha256sum "$BACKUP/SHA256SUMS" | awk '{print $1}'
+)
+
+STATE="/root/restore-v2-state/${TARGET_SERIAL}/${IMAGE_ID}"
 
 mkdir -p "$STATE"
 
-# =====================================
-# 5. Confirmation
-# =====================================
-
-echo ""
-echo "======================================"
-echo "WARNING: DESTRUCTIVE RESTORE"
-echo "======================================"
-
-echo "Golden Image: $BACKUP"
-echo "Target disk: $TARGET"
-echo "Target serial: $SERIAL"
-echo "Target bytes: $TARGET_SIZE"
 echo "Progress directory: $STATE"
 
-lsblk -o NAME,SIZE,MODEL,SERIAL,MOUNTPOINTS
+if [[ -f "$STATE/gpt.done" ]]; then
 
-echo ""
-echo "ALL ORIGINAL DATA ON TARGET WILL BE LOST."
+    echo "Previous GPT restore record found."
+    echo "Resume only if the target disk has not been"
+    echo "booted or modified since the interrupted restore."
 
-read -rp "Type RESTORE $SERIAL to continue: " CONFIRM
+    find "$STATE" -maxdepth 1 -name '*.done' -print
 
-[[ "$CONFIRM" == "RESTORE $SERIAL" ]] \
+    read -rp "Type RESUME or RESTART: " MODE
+
+    case "$MODE" in
+
+        RESUME)
+            echo "Resuming previous restore."
+            ;;
+
+        RESTART)
+            find "$STATE" -maxdepth 1 \
+                -name '*.done' -type f -delete
+            echo "Starting a complete restore."
+            ;;
+
+        *)
+            fail "Invalid selection."
+            ;;
+
+    esac
+
+else
+
+    if compgen -G "$STATE/p*.done" >/dev/null; then
+        fail "Partition records exist without GPT record."
+    fi
+
+fi
+
+# ==================================================
+# 08 - Final confirmation
+# ==================================================
+
+section "08 - Final Confirmation"
+
+lsblk -o NAME,SIZE,FSTYPE,MODEL,SERIAL,MOUNTPOINTS
+
+echo
+echo "Golden Image  : $BACKUP"
+echo "Target disk   : $TARGET"
+echo "Target serial : $TARGET_SERIAL"
+echo "Target bytes  : $TARGET_SIZE"
+echo
+echo "WARNING:"
+echo "ALL EXISTING DATA ON TARGET WILL BE OVERWRITTEN."
+echo
+
+read -rp "Type RESTORE $TARGET_SERIAL to continue: " CONFIRM
+
+[[ "$CONFIRM" == "RESTORE $TARGET_SERIAL" ]] \
     || fail "Restore cancelled."
 
 check_unmounted
 
-# =====================================
-# 6. Restore GPT
-# =====================================
+# ==================================================
+# 09 - GPT restore
+# ==================================================
+
+section "09 - GPT Partition Table Restore"
 
 if [[ ! -f "$STATE/gpt.done" ]]; then
-
-    echo "Restoring GPT partition table..."
 
     sgdisk --load-backup="$BACKUP/gpt.bin" "$TARGET"
 
@@ -256,9 +438,9 @@ if [[ ! -f "$STATE/gpt.done" ]]; then
 
     udevadm settle
 
-    sgdisk -v "$TARGET"
-
     sync
+
+    sgdisk -v "$TARGET"
 
     touch "$STATE/gpt.done"
 
@@ -266,43 +448,94 @@ else
 
     echo "GPT already restored. Skipping."
 
+    partprobe "$TARGET"
+
+    udevadm settle
+
+    sgdisk -v "$TARGET"
+
 fi
 
 check_unmounted
 
-# Validate partition boundaries
+# ==================================================
+# 10 - Partition boundaries verification
+# ==================================================
+
+section "10 - Partition Boundaries Verification"
+
 for i in {1..9}; do
 
     PART="${TARGET}p${i}"
 
     [[ -b "$PART" ]] \
-        || fail "Partition p${i} missing."
+        || fail "Partition p${i} is missing."
+
+    START=""
+    END=""
 
     read -r START END < <(
-        awk -v p="$i" \
-            '$1 == p && $2 ~ /^[0-9]+$/ && $3 ~ /^[0-9]+$/ {
+        awk -v p="$i" '
+            $1 == p &&
+            $2 ~ /^[0-9]+$/ &&
+            $3 ~ /^[0-9]+$/ {
                 print $2, $3
                 exit
-            }' "$BACKUP/partition-table.txt"
+            }
+        ' "$BACKUP/partition-table.txt"
+    ) || fail "Cannot read p${i} partition metadata."
+
+    [[ "$START" =~ ^[0-9]+$ ]] \
+        || fail "Invalid start sector for p${i}."
+
+    [[ "$END" =~ ^[0-9]+$ ]] \
+        || fail "Invalid end sector for p${i}."
+
+    (( END >= START )) \
+        || fail "Invalid partition boundaries."
+
+    EXPECTED_SIZE=$(
+        (echo $(( (END - START + 1) * SOURCE_SECTOR )))
     )
 
-    EXPECTED=$(( (END - START + 1) * SOURCE_SECTOR ))
+    ACTUAL_SIZE=$(blockdev --getsize64 "$PART")
 
-    ACTUAL_START=$(cat "/sys/class/block/$(basename "$PART")/start")
+    EXPECTED_START=$(( START * SOURCE_SECTOR / 512 ))
 
-    [[ "$ACTUAL" == "$EXPECTED" ]] \
+    SYSFS_START="/sys/class/block/$(basename "$PART")/start"
+
+    [[ -r "$SYSFS_START" ]] \
+        || fail "Cannot read p${i} kernel start sector."
+
+    ACTUAL_START=$(cat "$SYSFS_START")
+
+    [[ "$ACTUAL_SIZE" =~ ^[0-9]+$ ]] \
+        || fail "Invalid actual partition size."
+
+    [[ "$ACTUAL_START" =~ ^[0-9]+$ ]] \
+        || fail "Invalid actual start sector."
+
+    (( ACTUAL_SIZE == EXPECTED_SIZE )) \
         || fail "Partition p${i} size mismatch."
-5
-    ACTUAL_START=$(lsblk -dn -o START "$PART")
 
-    [[ "$ACTUAL_START" == "$(( START * SOURCE_SECTOR / 512 ))" ]] \
+    (( ACTUAL_START == EXPECTED_START )) \
         || fail "Partition p${i} start mismatch."
+
+    printf "p%s %-8s Size=%s Start=%s [PASS]\n" \
+        "$i" \
+        "${NAMES[$i]}" \
+        "$ACTUAL_SIZE" \
+        "$ACTUAL_START"
 
 done
 
-# =====================================
-# 7. Restore partitions p1-p9
-# =====================================
+echo "All nine partition boundaries verified."
+
+# ==================================================
+# 11 - Restore partition images
+# ==================================================
+
+section "11 - Restore Partition Images"
 
 for i in {1..9}; do
 
@@ -312,20 +545,28 @@ for i in {1..9}; do
 
     check_unmounted
 
+    mountpoint -q "$MOUNT" \
+        || fail "Backup HDD disconnected."
+
+    [[ "$(findmnt -n -o SOURCE -M "$MOUNT")" == "$BACKUP_DEVICE" ]] \
+        || fail "Backup device changed."
+
+    [[ "$(lsblk -dn -o SERIAL "$TARGET" | xargs)" == "$TARGET_SERIAL" ]] \
+        || fail "Target disk changed."
+
     if [[ -f "$STATE/p${i}.done" ]]; then
 
-        echo "Partition p${i} already restored. Skipping."
+        echo "p${i} $NAME already restored. Skipping."
+
         continue
 
     fi
 
-    echo ""
-    echo "======================================"
-    echo "Restoring p${i}: $NAME"
-    echo "Image: $IMAGE"
-    echo "Target: $PART"
-    echo "Started: $(date)"
-    echo "======================================"
+    section "Restoring p${i} - $NAME"
+
+    echo "Image   : $IMAGE"
+    echo "Target  : $PART"
+    echo "Started : $(date)"
 
     zstd -dc "$IMAGE" \
         | partclone.restore \
@@ -338,17 +579,22 @@ for i in {1..9}; do
     touch "$STATE/p${i}.done"
 
     echo "Completed: $(date)"
+    echo "p${i} $NAME [RESTORE PASS]"
 
 done
 
-# =====================================
-# 8. Verify all partitions restored
-# =====================================
+# ==================================================
+# 12 - Restore completion verification
+# ==================================================
+
+section "12 - Restore Completion Verification"
 
 for i in {1..9}; do
 
     [[ -f "$STATE/p${i}.done" ]] \
-        || fail "Partition p${i} not completed."
+        || fail "Partition p${i} restore incomplete."
+
+    echo "p${i} ${NAMES[$i]} [PASS]"
 
 done
 
@@ -358,20 +604,154 @@ udevadm settle
 
 sync
 
-echo ""
-echo "======================================"
-echo "GOLDEN IMAGE V2.0 RESTORE COMPLETED"
-echo "======================================"
+check_unmounted
 
-lsblk -o NAME,SIZE,FSTYPE,UUID,MOUNTPOINTS "$TARGET"
+# ==================================================
+# 13 - Filesystem UUID verification
+# ==================================================
+
+section "13 - Filesystem UUID Verification"
+
+for i in {1..9}; do
+
+    PART="${TARGET}p${i}"
+
+    EXPECTED_UUID=$(
+        awk -v p="/dev/nvme0n1p${i}:" \
+            '$1 == p {print; exit}' \
+            "$BACKUP/blkid.txt" \
+        | sed -n 's/.* UUID="\([^"]*\)".*/\1/p'
+    )
+
+    ACTUAL_UUID=$(
+        blkid -p -s UUID -o value "$PART" || true
+    )
+
+    if [[ -n "$EXPECTED_UUID" &&
+          "$EXPECTED_UUID" == "$ACTUAL_UUID" ]]; then
+
+        echo "p${i}: UUID PASS ($ACTUAL_UUID)"
+
+        PASS_COUNT=$((PASS_COUNT + 1))
+
+    else
+
+        echo "p${i}: UUID FAIL"
+        echo "Expected: $EXPECTED_UUID"
+        echo "Actual  : $ACTUAL_UUID"
+
+        FAIL_COUNT=$((FAIL_COUNT + 1))
+
+    fi
+
+done
+
+# ==================================================
+# 14 - EFI filesystem verification
+# ==================================================
+
+section "14 - EFI Filesystem Verification"
+
+check_unmounted
+
+if fsck.fat -n "${TARGET}p1"; then
+
+    echo "p1 EFI filesystem [PASS]"
+
+    PASS_COUNT=$((PASS_COUNT + 1))
+
+else
+
+    echo "p1 EFI filesystem [FAIL]"
+
+    FAIL_COUNT=$((FAIL_COUNT + 1))
+
+fi
+
+# ==================================================
+# 15 - EXT4 filesystem verification
+# ==================================================
+
+section "15 - EXT4 Filesystem Verification"
+
+for i in {2..9}; do
+
+    check_unmounted
+
+    echo
+    echo "Checking p${i} - ${NAMES[$i]}"
+
+    if e2fsck -fn "${TARGET}p${i}"; then
+
+        echo "p${i} filesystem [PASS]"
+
+        PASS_COUNT=$((PASS_COUNT + 1))
+
+    else
+
+        echo "p${i} filesystem [FAIL]"
+
+        FAIL_COUNT=$((FAIL_COUNT + 1))
+
+    fi
+
+done
+
+# ==================================================
+# 16 - Final GPT and disk status
+# ==================================================
+
+section "16 - Final GPT and Disk Status"
 
 sgdisk -v "$TARGET"
 
-echo ""
-echo "Next: filesystem and UEFI checks."
-echo "Do not connect to production network yet."
+lsblk -o NAME,SIZE,START,FSTYPE,UUID,MOUNTPOINTS "$TARGET"
 
+sync
+
+# ==================================================
+# 17 - Final result
+# ==================================================
+
+section "17 - Final Restore Result"
+
+echo "Golden Image : DGX-Spark-Golden-V2.0"
+echo "Target       : $TARGET"
+echo "Serial       : $TARGET_SERIAL"
+echo "Partitions   : 9/9 restored"
+echo
+echo "Verification PASS : $PASS_COUNT"
+echo "Verification FAIL : $FAIL_COUNT"
+echo
+echo "Restore logs:"
+echo "$STATE"
+
+if (( FAIL_COUNT > 0 )); then
+
+    echo
+    echo "RESTORE COMPLETED WITH VERIFICATION ERRORS."
+    echo "Do not boot until errors are reviewed."
+
+    exit 1
+
+fi
+
+touch "$STATE/verification.done"
+
+echo
+echo "==============================================="
+echo "GOLDEN IMAGE V2.0 RESTORE COMPLETED"
+echo "ALL FILESYSTEM AND UUID CHECKS PASSED"
+echo "==============================================="
+echo
+echo "Next steps:"
+echo "1. Verify UEFI boot entry."
+echo "2. Configure hostname and machine identity."
+echo "3. Configure management and RDMA IP."
+echo "4. Safely unmount backup HDD."
+echo "5. Boot DGX OS and perform system verification."
 ```
+
 
 After save
 ```
